@@ -4,7 +4,10 @@
 Caddy asks /check before every request to /upload, and before any other request
 that sends data. It is allowed with either
   - a cookie, given out after passing Cloudflare Turnstile ("I'm not a bot"), or
-  - the upload password (HTTP basic auth), for scripts such as the CI pipeline.
+  - the upload password (HTTP basic auth), for scripts, or
+  - for POST /upload only, the signed ID that GitHub gives a workflow run, if
+    its repository is in UPLOAD_REPOS. The log is then labelled with the
+    repository's name.
 Browsers with neither see the Turnstile page. If no Turnstile keys are set,
 they are asked for the password instead, so uploads are never simply open.
 Deleting (/check-password) always takes the password.
@@ -32,6 +35,7 @@ import urllib.request
 SOCKET = '/opt/flight_review/gate/gate.sock'
 DATA = '/opt/flight_review_data'
 KEY_FILE = '/opt/flight_review/gate-cookie.key'
+GITHUB = 'https://token.actions.githubusercontent.com'
 VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
 COOKIE = 'upload_pass'
 VALID_FOR = 12 * 3600
@@ -59,6 +63,64 @@ form { min-height: 65px; }
 <script>function passed() { document.getElementById('gate').submit(); }</script>
 <noscript><p>This check needs JavaScript.</p></noscript>
 </body></html>"""
+
+
+def unbase64(text):
+    return base64.urlsafe_b64decode(text + '=' * (-len(text) % 4))
+
+
+class GitHubIds:
+    """Checks the signed ID (an OIDC token) of a GitHub Actions run."""
+
+    def __init__(self, audience, repos):
+        self.audience = audience
+        # "owner/name=id,...": the id too, so a deleted and re-created name doesn't count
+        self.repos = dict(item.rsplit('=', 1) for item in repos.split(',') if item)
+        self.lock, self.keys, self.fetched = threading.Lock(), {}, 0
+
+    def fetch_keys(self):
+        with urllib.request.urlopen(GITHUB + '/.well-known/jwks', timeout=10) as reply:
+            return {key['kid']: (int.from_bytes(unbase64(key['n']), 'big'), int.from_bytes(unbase64(key['e']), 'big'))
+                    for key in json.load(reply)['keys'] if key.get('kty') == 'RSA'}
+
+    def key(self, kid):
+        with self.lock:
+            age = time.time() - self.fetched
+            if age > 3600 or (kid not in self.keys and age > 60):
+                self.fetched = time.time()
+                self.keys = self.fetch_keys()
+            return self.keys.get(kid)
+
+    def signed_by_github(self, header, signed, signature):
+        """RSASSA-PKCS1-v1_5 with SHA-256, compared against the whole expected block."""
+        key = self.key(header.get('kid')) if header.get('alg') == 'RS256' else None
+        if not key or key[0].bit_length() < 2048:
+            return False
+        size = (key[0].bit_length() + 7) // 8
+        if len(signature) != size:
+            return False
+        digest = bytes.fromhex('3031300d060960864801650304020105000420') + hashlib.sha256(signed).digest()
+        expected = b'\x00\x01' + b'\xff' * (size - len(digest) - 3) + b'\x00' + digest
+        return hmac.compare_digest(pow(int.from_bytes(signature, 'big'), key[1], key[0]).to_bytes(size, 'big'), expected)
+
+    def repo(self, authorization):
+        """The name of the allowed repository this ID belongs to, or None."""
+        scheme, _, token = (authorization or '').partition(' ')
+        if scheme.lower() != 'bearer' or not self.repos or len(token) > 8192:
+            return None
+        try:
+            head, body, signature = token.strip().split('.')
+            claims, now = json.loads(unbase64(body)), time.time()
+            name = claims['repository']
+            if (claims['iss'] != GITHUB or claims['aud'] != self.audience or name not in self.repos
+                    or str(claims['repository_id']) != self.repos[name]
+                    or not claims['nbf'] - 60 <= now < claims['exp']):
+                return None
+            if self.signed_by_github(json.loads(unbase64(head)), (head + '.' + body).encode(), unbase64(signature)):
+                return name
+        except (KeyError, TypeError, ValueError, AttributeError, OSError) as error:
+            print('GitHub ID not accepted:', repr(error)[:200], flush=True)
+        return None
 
 
 class Usage:
@@ -159,7 +221,7 @@ class Gate:
                        'action': self.action}
 
 
-def handler(gate, usage=None):
+def handler(gate, usage=None, github=None):
     class Handler(http.server.BaseHTTPRequestHandler):
         def reply(self, status, body='', **headers):
             data = body.encode()
@@ -172,13 +234,15 @@ def handler(gate, usage=None):
             self.wfile.write(data)
 
         def do_GET(self):  # /check or /check-password, from Caddy
+            repo = None
             if self.path.startswith('/check-password'):
                 if gate.password_ok(self.headers.get('Authorization')):
                     self.reply(200)
                 else:
                     self.reply(401, 'Login needed.', WWW_Authenticate='Basic realm="Flight Review admin"')
             elif gate.cookie_ok(self.headers.get('Cookie'), time.time()) or \
-                    gate.password_ok(self.headers.get('Authorization')):
+                    gate.password_ok(self.headers.get('Authorization')) or \
+                    (repo := self.from_github()):
                 size = self.headers.get('X-Upload-Size', '')
                 if self.headers.get('X-Forwarded-Method', 'GET') == 'GET':
                     size = 0
@@ -188,6 +252,8 @@ def handler(gate, usage=None):
                         and not usage.room_for(size):
                     self.reply(429, 'This month\'s upload limit (%d GB) is used up. It resets on the 1st.'
                                % (usage.limit // 10 ** 9))
+                elif repo:
+                    self.reply(200, X_Upload_Repo=repo)
                 else:
                     self.reply(200)
             elif not (gate.site_key and gate.secret) or self.headers.get('Authorization'):
@@ -196,6 +262,12 @@ def handler(gate, usage=None):
                 self.reply(403, gate.page())
             else:
                 self.reply(403, gate.page('That check ran out. Do it again, then upload your log once more.'))
+
+        def from_github(self):
+            if github and self.headers.get('X-Forwarded-Method') == 'POST' and \
+                    self.headers.get('X-Forwarded-Uri', '').partition('?')[0] == '/upload':
+                return github.repo(self.headers.get('Authorization'))
+            return None
 
         def do_POST(self):  # /upload-check, from the page above
             length = min(int(self.headers.get('Content-Length') or 0), 10000)
@@ -243,7 +315,8 @@ def main():
     print('upload gate ready:', 'Turnstile' if gate.site_key and gate.secret else 'password only', flush=True)
     usage = Usage(int(os.environ['MONTHLY_UPLOAD_GB']) * 10 ** 9,
                   int(os.environ['MAX_UPLOAD_MB']) * 1024 ** 2, os.environ['BACKUP_BUCKET'])
-    Server(SOCKET, handler(gate, usage)).serve_forever()
+    github = GitHubIds('https://' + os.environ['SITE_HOST'], os.environ.get('UPLOAD_REPOS', ''))
+    Server(SOCKET, handler(gate, usage, github)).serve_forever()
 
 
 if __name__ == '__main__':

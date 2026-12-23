@@ -1,7 +1,8 @@
 #!/bin/bash
 # First-boot setup: PX4 Flight Review behind Caddy (automatic HTTPS) on Amazon
 # Linux 2023. Started by the instance's user data with DOMAIN, REDIRECT_DOMAINS,
-# FR_COMMIT, BACKUP_BUCKET, MAX_UPLOAD_MB and MONTHLY_UPLOAD_GB set.
+# FR_COMMIT, BACKUP_BUCKET, MAX_UPLOAD_MB, MONTHLY_UPLOAD_GB
+# and UPLOAD_REPOS set.
 set -euxo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 DATA_DIR=/opt/flight_review_data
@@ -69,11 +70,17 @@ ${DOMAIN} {
 	# Flight Review also takes uploads at /, so that address never reaches it.
 	redir / /browse
 	handle /upload* {
-		forward_auth unix//run/gate/gate.sock {
-			uri /check
-			header_up X-Upload-Size {http.request.header.Content-Length}
+		route {
+			# Only the gate may say which repository a log is from.
+			request_header -X-Upload-Repo
+			forward_auth unix//run/gate/gate.sock {
+				uri /check
+				header_up X-Upload-Size {http.request.header.Content-Length}
+				copy_headers X-Upload-Repo
+			}
+			request_header -Authorization
+			reverse_proxy flight_review_app:5006
 		}
-		reverse_proxy flight_review_app:5006
 	}
 	# Deleting takes the password as well as the log's own token.
 	handle /edit_entry* {
@@ -141,7 +148,7 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=/etc/flight-review.env
-Environment=SITE_HOST=${DOMAIN} MONTHLY_UPLOAD_GB=${MONTHLY_UPLOAD_GB} MAX_UPLOAD_MB=${MAX_UPLOAD_MB}
+Environment=SITE_HOST=${DOMAIN} MONTHLY_UPLOAD_GB=${MONTHLY_UPLOAD_GB} MAX_UPLOAD_MB=${MAX_UPLOAD_MB} UPLOAD_REPOS=${UPLOAD_REPOS}
 ExecStart=/usr/bin/python3 $HERE/upload-gate.py
 Restart=always
 RestartSec=3

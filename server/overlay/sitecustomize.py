@@ -5,6 +5,8 @@
 2. bokeh Server: raise the upload size limit to MAX_UPLOAD_MB.
 3. DownloadHandler: send logs in small pieces. Flight Review reads the whole
    file into memory first, so a few big downloads could take the site down.
+4. UploadHandler: start the description of a log that a GitHub workflow
+   uploaded with the repository's name, which server/upload-gate.py checked.
 
 Nothing in the Flight Review source tree is changed, so updating it only means
 building a newer commit. If one of these names ever disappears upstream, the
@@ -83,8 +85,28 @@ def patch_download(module):
     module.DownloadHandler.get = get
 
 
+def patch_upload(module):
+    original = module.UploadHandler.post
+
+    def post(self, *args, **kwargs):
+        repo = self.request.headers.get('X-Upload-Repo', '')
+        if re.match(r'^[\w.-]+/[\w.-]+$', repo) and self.multipart_streamer:
+            get_values = self.multipart_streamer.get_values
+
+            def labelled(*args, **kwargs):
+                values = get_values(*args, **kwargs)
+                values['description'] = ('[%s] ' % repo).encode() + values.get('description', b'')
+                return values
+
+            self.multipart_streamer.get_values = labelled
+        return original(self, *args, **kwargs)
+
+    module.UploadHandler.post = post
+
+
 PATCHES = {'helper': patch_helper, 'plot_app.helper': patch_helper,
-           'bokeh.server.server': patch_server, 'tornado_handlers.download': patch_download}
+           'bokeh.server.server': patch_server, 'tornado_handlers.download': patch_download,
+           'tornado_handlers.upload': patch_upload}
 
 
 class PatchFinder(importlib.abc.MetaPathFinder):

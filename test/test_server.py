@@ -1,13 +1,16 @@
 """Unit tests for the scripts in server/. Run with: npm test"""
+import base64
 import contextlib
 import datetime
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -242,6 +245,122 @@ class OverlayTest(unittest.TestCase):
         self.assertEqual(got, ['some-id\n'])
 
 
+class UploadGateTestBase(unittest.TestCase):
+    def setUp(self):
+        self.module = load('upload_gate', 'upload-gate.py')
+        self.gate = self.make('site', 'secret')
+
+    def make(self, site_key, secret, password='pw'):
+        return self.module.Gate(password, site_key, secret, b'k' * 32, 'logs.example')
+
+    def ask(self, gate, method='GET', path='/check', body='', usage=None, github=None, **headers):
+        """One request over a real socket; returns (status, headers, body)."""
+        path_ = '/tmp/gate-test-%d.sock' % os.getpid()
+        server = self.module.Server(path_, self.module.handler(gate, usage, github))
+        threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}).start()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.connect(path_)
+                lines = ['%s %s HTTP/1.0' % (method, path), 'Content-Length: %d' % len(body)]
+                lines += ['%s: %s' % (k.replace('_', '-'), v) for k, v in headers.items()]
+                sock.sendall(('\r\n'.join(lines) + '\r\n\r\n' + body).encode())
+                head, _, content = sock.makefile(newline='').read().partition('\r\n\r\n')
+        finally:
+            server.shutdown()
+            server.server_close()
+            os.unlink(path_)
+        return int(head.split()[1]), head, content
+
+
+class GitHubIdTest(UploadGateTestBase):
+    """IDs signed with a throwaway key that stands in for GitHub's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.folder)
+        cls.keys = {}
+        for name in ('github', 'attacker'):
+            path = '%s/%s.pem' % (cls.folder, name)
+            subprocess.run(['openssl', 'genrsa', '-out', path, '2048'], check=True, capture_output=True)
+            out = subprocess.run(['openssl', 'rsa', '-in', path, '-modulus', '-noout'], check=True, capture_output=True)
+            cls.keys[name] = int(out.stdout.decode().strip().split('=')[1], 16)
+
+    def setUp(self):
+        super().setUp()
+        self.github = self.module.GitHubIds('https://logs.example', 'me/pipeline=42')
+        self.fetches = 0
+        def fetch_keys():
+            self.fetches += 1
+            return {'k1': (self.keys['github'], 65537)}
+        self.github.fetch_keys = fetch_keys
+
+    def token(self, signer='github', head=None, **claims):
+        encode = lambda x: base64.urlsafe_b64encode(x).decode().rstrip('=')
+        now = time.time()
+        claims = {'iss': self.module.GITHUB, 'aud': 'https://logs.example', 'nbf': now - 5, 'exp': now + 300,
+                  'repository': 'me/pipeline', 'repository_id': '42', **claims}
+        signed = '.'.join(encode(json.dumps(x).encode()) for x in ({'alg': 'RS256', 'kid': 'k1', **(head or {})}, claims))
+        signature = subprocess.run(['openssl', 'dgst', '-sha256', '-sign', '%s/%s.pem' % (self.folder, signer)],
+                                   input=signed.encode(), check=True, capture_output=True).stdout
+        return 'Bearer %s.%s' % (signed, encode(signature))
+
+    def test_real_id_is_accepted(self):
+        self.assertEqual(self.github.repo(self.token()), 'me/pipeline')
+
+    def test_everything_else_is_refused(self):
+        now = time.time()
+        bad = {'wrong key': self.token(signer='attacker'), 'other repo': self.token(repository='you/pipeline'),
+               're-created repo': self.token(repository_id='43'), 'for another site': self.token(aud='https://other.example'),
+               'expired': self.token(exp=now - 1), 'not yet valid': self.token(nbf=now + 600),
+               'other issuer': self.token(iss='https://evil.example'), 'no algorithm': self.token(head={'alg': 'none'}),
+               'other algorithm': self.token(head={'alg': 'HS256'}), 'unknown key': self.token(head={'kid': 'k2'}),
+               'unsigned': self.token().rsplit('.', 1)[0] + '.', 'junk': 'Bearer a.b.c', 'empty': 'Bearer ',
+               'list as repo': self.token(repository=['me/pipeline']), 'nothing': None}
+        head, body, signature = self.token().split('.')
+        bad['changed after signing'] = '.'.join((head, self.token(repository_id='042').split('.')[1], signature))
+        with contextlib.redirect_stdout(io.StringIO()):
+            for name, value in bad.items():
+                self.assertIsNone(self.github.repo(value), name)
+
+    def test_unknown_keys_do_not_hammer_github(self):
+        for _ in range(5):
+            self.github.repo(self.token(head={'kid': 'nope'}))
+        self.assertEqual(self.fetches, 1)
+
+    def test_id_only_opens_uploading_and_names_the_repo(self):
+        full = types.SimpleNamespace(limit=40 * 10 ** 9, largest=1000, room_for=lambda size: size < 1000)
+        def ask(uri='/upload', method='POST', path='/check', size='10'):
+            return self.ask(self.gate, path=path, usage=full, github=self.github, Authorization=self.token(),
+                            X_Forwarded_Uri=uri, X_Forwarded_Method=method, X_Upload_Size=size)
+        status, head, _ = ask()
+        self.assertEqual(status, 200)
+        self.assertIn('X-Upload-Repo: me/pipeline', head)
+        self.assertEqual(ask(size='1000')[0], 429)  # the same monthly limit
+        self.assertEqual(ask(uri='/error_label')[0], 401)
+        self.assertEqual(ask(uri='/edit_entry', path='/check-password')[0], 401)
+        self.assertEqual(ask(method='GET')[0], 401)
+
+
+class UploadLabelTest(unittest.TestCase):
+    def description(self, **headers):
+        overlay = load('overlay_up', 'overlay/sitecustomize.py')
+        sys.meta_path[:] = [f for f in sys.meta_path if type(f).__name__ != 'PatchFinder']
+        class Handler:
+            request = types.SimpleNamespace(headers=headers)
+            multipart_streamer = types.SimpleNamespace(get_values=lambda names: {'description': b'a flight'})
+            def post(self): return self.multipart_streamer.get_values(['description'])['description']
+        overlay.patch_upload(types.SimpleNamespace(UploadHandler=Handler))
+        return Handler().post()
+
+    def test_log_is_labelled_with_its_repo(self):
+        self.assertEqual(self.description(**{'X-Upload-Repo': 'me/pipeline'}), b'[me/pipeline] a flight')
+
+    def test_other_logs_are_not(self):
+        for headers in ({}, {'X-Upload-Repo': ''}, {'X-Upload-Repo': '<b>/x y'}):
+            self.assertEqual(self.description(**headers), b'a flight')
+
+
 class DownloadTest(unittest.TestCase):
     def run_get(self, log_id, kind='0', size=600000):
         overlay = load('overlay_dl', 'overlay/sitecustomize.py')
@@ -274,32 +393,7 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(self.run_get('../../etc/passwd')[0], ['original'])
 
 
-class UploadGateTest(unittest.TestCase):
-    def setUp(self):
-        self.module = load('upload_gate', 'upload-gate.py')
-        self.gate = self.make('site', 'secret')
-
-    def make(self, site_key, secret, password='pw'):
-        return self.module.Gate(password, site_key, secret, b'k' * 32, 'logs.example')
-
-    def ask(self, gate, method='GET', path='/check', body='', usage=None, **headers):
-        """One request over a real socket; returns (status, headers, body)."""
-        path_ = '/tmp/gate-test-%d.sock' % os.getpid()
-        server = self.module.Server(path_, self.module.handler(gate, usage))
-        threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}).start()
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.connect(path_)
-                lines = ['%s %s HTTP/1.0' % (method, path), 'Content-Length: %d' % len(body)]
-                lines += ['%s: %s' % (k.replace('_', '-'), v) for k, v in headers.items()]
-                sock.sendall(('\r\n'.join(lines) + '\r\n\r\n' + body).encode())
-                head, _, content = sock.makefile(newline='').read().partition('\r\n\r\n')
-        finally:
-            server.shutdown()
-            server.server_close()
-            os.unlink(path_)
-        return int(head.split()[1]), head, content
-
+class UploadGateTest(UploadGateTestBase):
     def test_cookie_works_until_it_expires(self):
         cookie = 'a=b; upload_pass=' + self.gate.new_cookie(1000)
         self.assertTrue(self.gate.cookie_ok(cookie, 1001))

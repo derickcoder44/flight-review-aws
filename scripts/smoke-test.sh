@@ -66,12 +66,23 @@ except OSError:
 PY")"
 check "upload page with the password" 200 "$(code -K "$AUTH" "$URL/upload")"
 
-LOG=$(req -K "$AUTH" --form-string description=smoke-test --form-string email= --form-string type=personal \
+# An ID that names the right repository but isn't signed by GitHub.
+FAKE=$(python3 -c '
+import base64, json, sys, time
+b = lambda x: base64.urlsafe_b64encode(x).decode().rstrip("=")
+kid = "38826b17-6a30-5f9b-b169-8beb8202f723"
+claims = {"iss": "https://token.actions.githubusercontent.com", "aud": sys.argv[1], "nbf": 0, "exp": time.time() + 600,
+          "repository": "harelab-ucsc/px4-preflight-demo", "repository_id": "1226915293"}
+print(b(json.dumps({"alg": "RS256", "kid": kid}).encode()) + "." + b(json.dumps(claims).encode()) + "." + b(b"x" * 256))' "$URL")
+check "a forged GitHub ID is refused" 401 "$(code -H "Authorization: Bearer $FAKE" -F "filearg=@$ULG" "$URL/upload")"
+
+LOG=$(req -K "$AUTH" -H "X-Upload-Repo: someone/else" --form-string description=smoke-test --form-string email= --form-string type=personal \
   --form-string source=CI --form-string redirect=false -F "filearg=@$ULG" "$URL/upload" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["url"].split("log=")[1])')
 echo "      uploaded $LOG"
 UPLOADED=$SECONDS
 check "plot page" 200 "$(code "$URL/plot_app?log=$LOG")"
+check "a repository name can't be faked" 0 "$(req "$URL/plot_app?log=$LOG" | grep -c "someone/else" || true)"
 check "3D page" 200 "$(code "$URL/3d?log=$LOG")"
 
 if [ "$MODE" != --live ]; then
