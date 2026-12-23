@@ -1,0 +1,23 @@
+{
+  "name": "flight-review-aws",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CDK app that hosts PX4 Flight Review on one small EC2 instance",
+  "scripts": {
+    "test": "tsc --noEmit && python3 -I test/test_server.py && node --require ts-node/register --test test/stack.test.ts",
+    "deploy": "scripts/deploy.sh",
+    "integ": "scripts/smoke-test.sh FlightReview --live",
+    "try-update": "scripts/try-update.sh",
+    "diff": "cdk diff FlightReview"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "aws-cdk": "^2.1000.0",
+    "ts-node": "^10.9.2",
+    "typescript": "~5.6.0"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.170.0",
+    "constructs": "^10.4.0"
+  }
+}

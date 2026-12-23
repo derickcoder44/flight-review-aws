@@ -1,0 +1,21 @@
+{
+  "app": "npx ts-node --prefer-ts-exts bin/app.ts",
+  "context": {
+    "@aws-cdk/aws-ec2:uniqueImdsv2TemplateName": true,
+    "@aws-cdk/core:bootstrapQualifier": "fltreview",
+    "flightReview": {
+      "region": "us-west-2",
+      "zoneName": "mathews.one",
+      "hostName": "flight-review.derick",
+      "redirectHostNames": [],
+      "instanceType": "t4g.micro",
+      "rootVolumeGb": 10,
+      "flightReviewCommit": "ba8f5ea50c5147e84d9eeb10d09a56f16327d16b",
+      "maxUploadMb": 1024,
+      "monthlyUploadGb": 40,
+      "alertStorageGb": 1000,
+      "alertDailyTrafficGb": 100,
+      "stopDailyTrafficGb": 200
+    }
+  }
+}

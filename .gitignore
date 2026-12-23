@@ -1,0 +1,7 @@
+node_modules/
+cdk.out/
+*.js
+*.d.ts
+__pycache__/
+cdk.context.json
+.DS_Store
