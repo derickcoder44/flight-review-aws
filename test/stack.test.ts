@@ -15,6 +15,7 @@ const config = {
   flightReviewCommit: 'abc123',
   maxUploadMb: 1024,
   monthlyUploadGb: 40,
+  uploadRepos: { 'me/pipeline': 42 },
   alertEmail: 'me@example.com',
   alertStorageGb: 1000,
   alertDailyTrafficGb: 100,
@@ -72,6 +73,8 @@ test('first boot gets the version and upload limit', () => {
   const script = JSON.stringify(instance.Properties.UserData);
   assert.match(script, /FR_COMMIT=\\+"abc123/);
   assert.match(script, /MAX_UPLOAD_MB=\\+"1024/);
+  assert.match(script, /UPLOAD_REPOS=\\+"me\/pipeline=42/);
+  assert.throws(() => synth({ uploadRepos: { 'a/b"; rm -rf /': 1 } }), /bad entry/);
 });
 
 test('a new Flight Review version replaces the server', () => {

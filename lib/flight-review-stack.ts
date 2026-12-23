@@ -31,6 +31,8 @@ export interface FlightReviewConfig {
   testCertificates?: boolean;
   /** All uploads together stop at this many GB per calendar month. */
   monthlyUploadGb: number;
+  /** GitHub repositories whose workflows may upload without a password: name -> repository id. */
+  uploadRepos: Record<string, number>;
   /** Where the storage and traffic alarms go. No address, no emails. */
   alertEmail?: string;
   alertStorageGb: number;
@@ -115,6 +117,10 @@ export class FlightReviewStack extends cdk.Stack {
       exclude: ['__pycache__', '*.pyc'],
     });
     server.grantRead(role);
+    const uploadRepos = Object.entries(cfg.uploadRepos).map(([name, id]) => {
+      if (!/^[\w.-]+\/[\w.-]+$/.test(name) || !Number.isInteger(id)) throw new Error(`uploadRepos: bad entry ${name}`);
+      return `${name}=${id}`;
+    });
     const userData = ec2.UserData.custom(
       [
         '#!/bin/bash',
@@ -126,6 +132,7 @@ export class FlightReviewStack extends cdk.Stack {
         `export DOMAIN="${domain}" REDIRECT_DOMAINS="${redirectDomains.join(' ')}"`,
         `export FR_COMMIT="${cfg.flightReviewCommit}" BACKUP_BUCKET="${backups.bucketName}"`,
         `export MAX_UPLOAD_MB="${cfg.maxUploadMb}" MONTHLY_UPLOAD_GB="${cfg.monthlyUploadGb}"`,
+        `export UPLOAD_REPOS="${uploadRepos.join(',')}"`,
         ...(cfg.testCertificates ? ['export TEST_CERTS=1'] : []),
         'bash /opt/flight_review/server/setup.sh',
       ].join('\n'),

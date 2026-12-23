@@ -13,6 +13,9 @@
       "flightReviewCommit": "ba8f5ea50c5147e84d9eeb10d09a56f16327d16b",
       "maxUploadMb": 1024,
       "monthlyUploadGb": 40,
+      "uploadRepos": {
+        "harelab-ucsc/px4-preflight-demo": 1226915293
+      },
       "alertStorageGb": 1000,
       "alertDailyTrafficGb": 100,
       "stopDailyTrafficGb": 200

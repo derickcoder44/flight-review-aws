@@ -48,6 +48,12 @@ aws ssm get-parameter --region us-west-2 --name /flight-review/upload-password \
   --with-decryption --query Parameter.Value --output text | pbcopy
 ```
 
+GitHub workflows don't need the password. Each run can get a short-lived ID that
+GitHub signs, and the server accepts it for uploads if the repository is in
+`uploadRepos` in `cdk.json` (name and id; `gh api repos/OWNER/NAME --jq .id`).
+The log's description then starts with the repository's name. Adding or removing
+a repository takes effect on the next deploy.
+
 To set the Turnstile keys, create a widget for `flight-review.derick.mathews.one`
 in the Cloudflare dashboard, copy its secret key, and run
 `scripts/set-turnstile-keys.sh <site key>`. Until keys are set, the upload page
